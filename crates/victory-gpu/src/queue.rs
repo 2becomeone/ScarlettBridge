@@ -586,11 +586,91 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
 }
 
 /// The start of a present plane: frame token, then the plane's resources.
+/// The public x64 GDK layout is 0x48 bytes: token @0x00, count @0x08,
+/// resources @0x10; source rectangles, placement, colour space, filtering,
+/// extended descriptions and flags follow. Only the first three fields are
+/// measured in retail use, so this struct is the readable prefix and the
+/// stride below is used explicitly rather than Rust array indexing.
 #[repr(C)]
 pub(crate) struct Plane {
     token: u64,
     count: u32,
     resources: *const This,
+}
+
+/// The x64 stride of one `D3D12XBOX_PRESENT_PLANE_PARAMETERS`. Padding the
+/// prefix itself would be enough only if indexed as a Rust array; indexing
+/// the unpadded prefix would put plane 1 at 0x18 and read inside plane 0.
+#[cfg(windows)]
+pub(crate) const PLANE_STRIDE: usize = 0x48;
+
+/// Reads plane `index` through the kernel. Present memory is title memory;
+/// a wrong count or stale pointer must not fault the process.
+#[cfg(windows)]
+fn read_plane(base: *const Plane, index: usize) -> Option<Plane> {
+    let mut bytes = [0; size_of::<Plane>()];
+    // SAFETY: the address arithmetic stays in usize; the kernel validates
+    // the source pages in `read_into`.
+    let at = unsafe { (base as *const u8).add(index * PLANE_STRIDE) };
+    crate::host::read_into(at, &mut bytes).then(|| {
+        // SAFETY: every byte pattern is valid for the integer/pointer
+        // prefix; read unaligned because the byte buffer has no alignment.
+        unsafe { bytes.as_ptr().cast::<Plane>().read_unaligned() }
+    })
+}
+
+/// Reads one resource pointer of a plane's resource array, as [`read_plane`].
+#[cfg(windows)]
+fn read_resource(resources: *const This, index: usize) -> Option<This> {
+    let mut bytes = [0; size_of::<This>()];
+    // SAFETY: the address arithmetic stays in usize; the kernel validates
+    // the source pages in `read_into`.
+    let at = unsafe { (resources as *const u8).add(index * size_of::<This>()) };
+    crate::host::read_into(at, &mut bytes).then(|| {
+        // SAFETY: every byte pattern is valid for a raw pointer.
+        unsafe { bytes.as_ptr().cast::<This>().read_unaligned() }
+    })
+}
+
+/// Resolves the first resource of each readable plane to a host texture
+/// owner and the owner's state. `None` means the plane memory itself could
+/// not be read; individual invalid planes are left out so the remaining
+/// planes can still be shown (plane 0 by the copy path if it is the only
+/// usable one).
+#[cfg(windows)]
+fn presented_planes(planes: u32, base: *const Plane) -> Option<Vec<crate::host::PresentPlane>> {
+    let mut out = Vec::new();
+    for i in 0..planes as usize {
+        let plane = read_plane(base, i)?;
+        if plane.count != 1 {
+            static COUNT: std::sync::Once = std::sync::Once::new();
+            COUNT.call_once(|| {
+                tracing::warn!(
+                    count = plane.count,
+                    "a present plane with more than one resource is unsupported; presenting plane 0 only"
+                );
+            });
+            return Some(Vec::new());
+        }
+        let valid = if plane.resources.is_null() {
+            None
+        } else {
+            read_resource(plane.resources, 0)
+                .filter(|resource| !resource.is_null())
+                .and_then(crate::resource::host_copy_state)
+        };
+        let Some((copy, state)) = valid else {
+            // Plane 0 is the scene every later plane is composed over;
+            // without it there is no ordered composition to make. Losing a
+            // later plane still leaves the rest of the frame visible.
+            if i == 0 {
+                return Some(Vec::new());
+            }
+            continue;
+        };
+        out.push(crate::host::PresentPlane { copy, state });
+    }
+    Some(out)
 }
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
@@ -768,13 +848,15 @@ macro_rules! once {
 /// this shortcut shows.
 #[cfg(windows)]
 fn multiple_present_inputs(planes: u32, count: Option<u32>) {
-    if planes > 1 || count.is_some_and(|c| c > 1) {
+    let planes_dropped = planes > 1 && !crate::compose::on();
+    if planes_dropped || count.is_some_and(|c| c > 1) {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
                 planes,
                 count = ?count,
-                "a present has more than one plane or resource; only the first is shown"
+                planes_enabled = crate::compose::on(),
+                "a present has more than one plane or resource; only the first resource/plane is shown (multi-plane composition is VICTORY_PLANES, default on)"
             );
         });
     }
@@ -916,10 +998,33 @@ extern "system" fn present(
                                         "present skipped"
                                     ),
                                     Some(host) => {
-                                        const COPY_SOURCE: u32 = 0x800;
-                                        let state = crate::resource::host_transition(resource, COPY_SOURCE)
-                                            .map_or(COPY_SOURCE, |(_, before)| before);
-                                        let shown = host.present(texture, state, frame);
+                                        let mut shown = None;
+                                        let mut composed = false;
+                                        #[cfg(feature = "diagnostics")]
+                                        let mut original_state = 0;
+                                        if planes > 1 && crate::compose::on() {
+                                            if let Some(planes) = presented_planes(planes, plane_parameters) {
+                                                if planes.len() > 1 {
+                                                    #[cfg(feature = "diagnostics")]
+                                                    {
+                                                        original_state = planes[0].state;
+                                                    }
+                                                    shown = host.present_planes(&planes, frame);
+                                                    composed = shown.is_some();
+                                                }
+                                            }
+                                        }
+                                        if !composed {
+                                            const COPY_SOURCE: u32 = 0x800;
+                                            let state = crate::resource::host_transition(resource, COPY_SOURCE)
+                                                .map_or(COPY_SOURCE, |(_, before)| before);
+                                            #[cfg(feature = "diagnostics")]
+                                            {
+                                                original_state = state;
+                                            }
+                                            shown = host.present(texture, state, frame);
+                                            crate::resource::host_transition(resource, state);
+                                        }
                                         if shown.is_some() {
                                             static FIRST: std::sync::Once = std::sync::Once::new();
                                             FIRST.call_once(|| {
@@ -936,9 +1041,8 @@ extern "system" fn present(
                                                 );
                                             });
                                         }
-                                        crate::resource::host_transition(resource, state);
                                         #[cfg(feature = "diagnostics")]
-                                        blinks(frame, resource, state, shown);
+                                        blinks(frame, resource, original_state, shown);
                                         #[cfg(not(feature = "diagnostics"))]
                                         let _ = shown;
                                     }
@@ -1185,6 +1289,33 @@ mod tests {
         assert_eq!(old[14], new[16]); // signal 0x70 → 0x80
         assert_eq!(old[30], new[32]); // present 0xf0 → 0x100
         assert_eq!(new[35], execute_x as *const ()); // 0x118
+    }
+
+    /// The x64 plane array is strided by the whole 0x48-byte GDK plane
+    /// record, not by the 0x18-byte prefix this layer reads. Reading plane
+    /// 1 at the prefix size would land in plane 0's rectangle pointer.
+    #[cfg(windows)]
+    #[test]
+    fn present_planes_use_the_retail_stride() {
+        assert_eq!(size_of::<Plane>(), 0x18);
+        assert_eq!(PLANE_STRIDE, 0x48);
+        let first_resource = 0x1111usize as This;
+        let second_resource = 0x2222usize as This;
+        let resources = [first_resource, second_resource];
+        let mut memory = vec![0u8; PLANE_STRIDE * 2];
+        for (i, token) in [11u64, 22].into_iter().enumerate() {
+            let at = i * PLANE_STRIDE;
+            memory[at..at + 8].copy_from_slice(&token.to_ne_bytes());
+            memory[at + 8..at + 12].copy_from_slice(&1u32.to_ne_bytes());
+            memory[at + 0x10..at + 0x18]
+                .copy_from_slice(&(unsafe { resources.as_ptr().add(i) } as usize).to_ne_bytes());
+        }
+        let base = memory.as_ptr().cast::<Plane>();
+        let one = read_plane(base, 0).expect("plane 0 prefix");
+        let two = read_plane(base, 1).expect("plane 1 prefix at the retail stride");
+        assert_eq!((one.token, one.count), (11, 1));
+        assert_eq!((two.token, two.count), (22, 1));
+        assert_eq!(read_resource(two.resources, 0), Some(second_resource));
     }
 
     #[test]

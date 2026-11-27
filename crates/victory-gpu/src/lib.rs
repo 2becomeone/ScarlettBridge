@@ -22,6 +22,8 @@ mod callers;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 mod cardstamps;
+#[cfg(windows)]
+mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;

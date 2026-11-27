@@ -1733,6 +1733,15 @@ pub(crate) fn placed_textures() -> u64 {
     PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
 }
 
+/// A host texture owner and its state in one lookup: holding the owner
+/// keeps an idle sweep from taking the texture between the two answers.
+#[cfg(windows)]
+pub(crate) fn host_copy_state(this: This) -> Option<(std::sync::Arc<HostTexture>, u32)> {
+    let (host, _) = hosted(this, true)?;
+    let state = host.state.load(std::sync::atomic::Ordering::Relaxed);
+    Some((host, state))
+}
+
 /// Moves the host texture to `wanted` (a host texture state); the host
 /// resource and the state it leaves, if that is a change.
 #[cfg(windows)]

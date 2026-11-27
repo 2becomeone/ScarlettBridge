@@ -2041,6 +2041,10 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Host texture owners whose memory must stay allocated while the list
+    /// is in the air. Keeping only the D3D12 object is not enough: dropping
+    /// the owner may free the placed-texture range under it.
+    texture_owners: Vec<std::sync::Arc<crate::resource::HostTexture>>,
     /// The host pipelines `bind_pipeline` kept (by address), so a pipeline
     /// the list binds again is not kept again.
     bound: std::collections::HashSet<usize>,
@@ -6265,6 +6269,12 @@ impl HostList {
         }
     }
 
+    /// Keeps a host texture's owner (and so its placed range) alive until
+    /// the list is reset.
+    pub(crate) fn keep_texture(&self, texture: &std::sync::Arc<crate::resource::HostTexture>) {
+        self.deferred().texture_owners.push(texture.clone());
+    }
+
     /// Whether this is the first time since the reset that the list asks
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
@@ -6856,6 +6866,9 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    /// Pipelines and descriptor slots for multi-plane presents, keyed by
+    /// the swap chain format they render into.
+    compositor: Option<crate::compose::Compositor>,
 }
 
 fn process_cpu_us() -> Option<u64> {
@@ -7353,6 +7366,14 @@ impl Meter {
     }
 }
 
+/// A console present plane resolved to its host texture owner and the
+/// host state that owner is in. The owner is held so aliased console
+/// resources keep one underlying texture identity.
+pub(crate) struct PresentPlane {
+    pub(crate) copy: std::sync::Arc<crate::resource::HostTexture>,
+    pub(crate) state: u32,
+}
+
 impl Host {
     /// Shows `texture`, which is in `state` (a host state) and stays in it,
     /// as frame `frame` (saved if captures are on). `None` if nothing was
@@ -7486,6 +7507,245 @@ impl Host {
         }
     }
 
+    /// Shows several presented planes in order, plane 0 opaque and planes
+    /// 1.. as premultiplied-alpha overlays. Falls back to the unchanged
+    /// single-plane copy path with plane 0 whenever composition cannot be
+    /// prepared, so a failed compositor never becomes a black frame.
+    pub(crate) fn present_planes(&self, planes: &[PresentPlane], frame: u64) -> Option<bool> {
+        crate::zone!("present planes to window");
+        let first = planes.first()?;
+        if planes.len() == 1 {
+            return self.present(&first.copy.texture, first.state, frame);
+        }
+        // SAFETY: live host resources.
+        let descs: Vec<D3D12_RESOURCE_DESC> = planes
+            .iter()
+            .map(|plane| unsafe { plane.copy.texture.GetDesc() })
+            .collect();
+        let primary = descs[0];
+        let Some(format) = swap_format(primary.Format) else {
+            tracing::warn!(format = primary.Format.0, "cannot present this format");
+            return None;
+        };
+        let count = planes.len().min(crate::compose::MAX_PLANES);
+        if count != planes.len() {
+            static TOO_MANY: std::sync::Once = std::sync::Once::new();
+            TOO_MANY.call_once(|| {
+                tracing::warn!(
+                    planes = planes.len(),
+                    composed = count,
+                    "more present planes than the compositor takes; later planes are not shown"
+                );
+            });
+        }
+        let mut inputs = Vec::with_capacity(count);
+        for (plane, desc) in planes[..count].iter().zip(&descs[..count]) {
+            let Some(view_format) = crate::compose::view_format(desc) else {
+                static BAD: std::sync::Once = std::sync::Once::new();
+                BAD.call_once(|| {
+                    tracing::warn!(
+                        format = desc.Format.0,
+                        width = desc.Width,
+                        height = desc.Height,
+                        array = desc.DepthOrArraySize,
+                        samples = desc.SampleDesc.Count,
+                        flags = format_args!("{:#x}", desc.Flags.0),
+                        "a present plane cannot be sampled; presenting plane 0 only"
+                    );
+                });
+                return self.present(&first.copy.texture, first.state, frame);
+            };
+            inputs.push(crate::compose::PlaneInput {
+                texture: &plane.copy.texture,
+                view_format,
+                width: desc.Width as u32,
+                height: desc.Height,
+            });
+        }
+        let mut width = 0;
+        let mut height = 0;
+        for input in &inputs {
+            width = width.max(input.width);
+            height = height.max(input.height);
+        }
+        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if presenter.is_none() {
+            *presenter = match self.presenter(width, height, format) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    tracing::warn!(error = %e, width, height, "no swap chain for presented planes; presenting plane 0 only");
+                    drop(presenter);
+                    return self.present(&first.copy.texture, first.state, frame);
+                }
+            };
+        }
+        let p = presenter.as_mut()?;
+        if (p.width, p.height, p.format) != (width, height, format) {
+            // Presents sent ahead hold back buffers and compositor
+            // descriptors until they have run.
+            settle_now(WHY_SYNC);
+            // SAFETY: no back buffer is held; every submission was waited for.
+            let resized = unsafe {
+                p.swap_chain
+                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+            };
+            match resized {
+                Ok(()) => (p.width, p.height, p.format) = (width, height, format),
+                Err(e) => {
+                    tracing::warn!(error = %e, width, height, "swap chain for presented planes not resized; presenting plane 0 only");
+                    drop(presenter);
+                    return self.present(&first.copy.texture, first.state, frame);
+                }
+            }
+        }
+        if p.compositor.as_ref().map(|c| c.format) != Some(format) {
+            match crate::compose::Compositor::new(&self.device, format) {
+                Ok(compositor) => p.compositor = Some(compositor),
+                Err(e) => {
+                    static FAILED: std::sync::Once = std::sync::Once::new();
+                    FAILED.call_once(|| {
+                        tracing::warn!(error = %e, "compositor initialization failed; presenting plane 0 only");
+                    });
+                    drop(presenter);
+                    return self.present(&first.copy.texture, first.state, frame);
+                }
+            }
+        }
+        // SAFETY: our swap chain, list and live source textures.
+        unsafe {
+            let index = p.swap_chain.GetCurrentBackBufferIndex();
+            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+                drop(presenter);
+                return self.present(&first.copy.texture, first.state, frame);
+            };
+            #[cfg(feature = "diagnostics")]
+            let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+            #[cfg(not(feature = "diagnostics"))]
+            let read_now = false;
+            let slot = if late_free_present() && !read_now {
+                let finished = FINISHED.load(Ordering::Acquire);
+                p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+                    let list = self.new_list().ok()?;
+                    list.close();
+                    p.ahead.push((list, 0));
+                    Some(p.ahead.len() - 1)
+                })
+            } else {
+                None
+            };
+            let copy = match slot {
+                Some(i) => &p.ahead[i].0,
+                None => &p.copy,
+            };
+            copy.reset();
+            // Holding only the COM object is not enough for a placed host
+            // texture: its owner frees the heap range. Keep each distinct
+            // owner until this list is reset after its flight.
+            let mut owners = std::collections::HashSet::new();
+            for plane in &planes[..count] {
+                if owners.insert(std::sync::Arc::as_ptr(&plane.copy) as usize) {
+                    copy.keep_texture(&plane.copy);
+                }
+            }
+            let list = &copy.list;
+            let shader = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            let mut seen = std::collections::HashSet::new();
+            let mut before = Vec::with_capacity(count + 1);
+            let mut after = Vec::with_capacity(count);
+            for plane in &planes[..count] {
+                // Distinct console resources may share one host texture. It
+                // changes state once here and returns to its original state
+                // once below, no matter how many planes sample it.
+                if seen.insert(plane.copy.texture.as_raw() as usize) {
+                    let state = D3D12_RESOURCE_STATES(plane.state as i32);
+                    if state != shader {
+                        before.push(transition(&plane.copy.texture, state, shader));
+                        after.push(transition(&plane.copy.texture, shader, state));
+                    }
+                }
+            }
+            before.push(transition(
+                &back,
+                D3D12_RESOURCE_STATE_PRESENT,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            ));
+            list.Barred(&before);
+            let descriptor_slot = slot.map_or(0, |i| i + 1);
+            let recorded = p
+                .compositor
+                .as_mut()
+                .expect("compositor prepared above")
+                .record(self, descriptor_slot, list, &inputs, &back, (width, height));
+            if let Err(e) = recorded {
+                tracing::warn!(error = %e, "could not record presented planes; presenting plane 0 only");
+                copy.close();
+                drop(presenter);
+                return self.present(&first.copy.texture, first.state, frame);
+            }
+            #[cfg(feature = "diagnostics")]
+            let (capture, probe) = {
+                list.Barred(&[transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                let capture = crate::capture::wanted(frame)
+                    .then(|| crate::capture::read_back(&self.device, list, &back))
+                    .flatten();
+                let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, &back) };
+                list.Barred(&[transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                )]);
+                (capture, probe)
+            };
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                let _ = frame;
+                list.Barred(&[transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                )]);
+            }
+            if !after.is_empty() {
+                list.Barred(&after);
+            }
+            copy.close();
+            match slot {
+                Some(i) => {
+                    let flown = self.execute_own(copy);
+                    p.ahead[i].1 = flown;
+                }
+                None => self.execute(&[copy]),
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some((buffer, footprint)) = capture {
+                crate::capture::save_read_back(frame, &buffer, &footprint);
+            }
+            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            static COMPOSED: std::sync::Once = std::sync::Once::new();
+            COMPOSED.call_once(|| {
+                let sizes: Vec<String> = inputs.iter().map(|p| format!("{}x{}", p.width, p.height)).collect();
+                tracing::info!(
+                    planes = count,
+                    width,
+                    height,
+                    format = format.0,
+                    switch = "VICTORY_PLANES",
+                    sizes = %sizes.join(" over "),
+                    "composing presented planes in order"
+                );
+            });
+            p.meter.frame(p.hwnd);
+            #[cfg(feature = "diagnostics")]
+            return Some(probe.is_some_and(|b| crate::capture::black(&b)));
+            #[cfg(not(feature = "diagnostics"))]
+            Some(false)
+        }
+    }
+
     fn presenter(
         &self,
         width: u32,
@@ -7527,6 +7787,7 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                compositor: None,
             })
         }
     }
